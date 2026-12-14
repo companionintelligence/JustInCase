@@ -9,6 +9,10 @@
 #   test_kiwix_parse      — the kiwix-serve response parsers. Needs cpp-httplib
 #                           for the same reason (kiwix_client.h includes it),
 #                           at the same pinned version as the Dockerfile.
+#   test_openai_parse      — the remote OpenAI-compatible client helpers
+#                           (URL splitting, response parsing, model-id
+#                           fallback). Needs both fetched headers, since
+#                           openai_client.h includes them.
 
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O1
@@ -48,18 +52,23 @@ test_kiwix_parse: test_kiwix_parse.cpp $(HTTPLIB_H) $(SRC_DIR)/kiwix_client.h \
                   $(SRC_DIR)/text_utils.h $(SRC_DIR)/config.h
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) -I$(DEPS_DIR) -o $@ test_kiwix_parse.cpp
 
+test_openai_parse: test_openai_parse.cpp $(HTTPLIB_H) $(JSON_HPP) \
+                   $(SRC_DIR)/openai_client.h $(SRC_DIR)/config.h
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) -I$(DEPS_DIR) -o $@ test_openai_parse.cpp
+
 test_telemetry_scrub: test_telemetry_scrub.cpp $(JSON_HPP) \
                       $(SRC_DIR)/telemetry_scrub.h $(SRC_DIR)/telemetry_redact.h
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) -I$(DEPS_DIR) -o $@ test_telemetry_scrub.cpp
 
-run: test_text_utils test_telemetry test_telemetry_scrub test_kiwix_parse
+run: test_text_utils test_telemetry test_telemetry_scrub test_kiwix_parse test_openai_parse
 	./test_text_utils
 	./test_telemetry
 	./test_telemetry_scrub
 	./test_kiwix_parse
+	./test_openai_parse
 
 clean:
-	rm -f test_text_utils test_telemetry test_telemetry_scrub test_kiwix_parse
+	rm -f test_text_utils test_telemetry test_telemetry_scrub test_kiwix_parse test_openai_parse
 	rm -rf $(DEPS_DIR)
 
 .PHONY: all run clean

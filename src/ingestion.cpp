@@ -69,7 +69,11 @@ int main() {
     std::signal(SIGTERM, handle_shutdown_signal);
 
     // ── Initialise llama backend ─────────────────────────────────────
-    llama_backend_init();
+    // Skipped entirely when the remote OpenAI-compatible embedding backend
+    // is configured (JIC_EMBEDDING_API_BASE): no GGUF is ever loaded, so
+    // there is no backend to initialise or free.
+    const bool emb_remote = remote_embeddings_enabled();
+    if (!emb_remote) llama_backend_init();
     llama_log_set([](enum ggml_log_level level, const char* text, void*) {
         if (level >= GGML_LOG_LEVEL_ERROR) fprintf(stderr, "%s", text);
     }, nullptr);
@@ -79,17 +83,25 @@ int main() {
     // or files dropped in later). Instead of crash-looping under the restart
     // policy, wait for it: retry until it loads or we're asked to stop. The
     // index then starts building the moment the model appears — no restart.
+    // In remote mode (emb_remote) there is no file to wait for: init() probes
+    // the endpoint and the loop simply retries until the pool answers.
     EmbeddingGenerator embeddings;
     bool warned = false;
     while (g_running.load()) {
         // Only attempt to load once the file exists and has stopped changing
         // (file_is_settled → false for a missing file, and for one still being
         // copied in): don't mmap a half-written model, which could SIGBUS.
-        if (file_is_settled(get_embedding_model_path()) && embeddings.init())
+        if ((emb_remote || file_is_settled(get_embedding_model_path()))
+            && embeddings.init())
             break;
         if (!warned) {
-            std::cerr << "Embedding model not available yet — "
-                      << describe_model_path(get_embedding_model_path()) << std::endl;
+            if (emb_remote) {
+                std::cerr << "Remote embedding backend not available yet — "
+                          << get_embedding_api_base() << std::endl;
+            } else {
+                std::cerr << "Embedding model not available yet — "
+                          << describe_model_path(get_embedding_model_path()) << std::endl;
+            }
             std::cerr << "Ingestion will wait and retry every "
                       << get_scan_interval_sec() << "s." << std::endl;
             warned = true;
@@ -99,7 +111,7 @@ int main() {
     if (!g_running.load()) {
         std::cout << "Stopped before the embedding model became available."
                   << std::endl;
-        llama_backend_free();
+        if (!emb_remote) llama_backend_free();
         jic::telemetry::shutdown();
         return 0;
     }
@@ -331,7 +343,7 @@ int main() {
     }
 
     std::cout << "Ingestion service stopped." << std::endl;
-    llama_backend_free();
+    if (!emb_remote) llama_backend_free();
     jic::telemetry::shutdown();
     return 0;
 }

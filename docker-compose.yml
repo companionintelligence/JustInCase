@@ -73,6 +73,18 @@ x-jic-env: &jic-env
   # default image can do — a GPU build needs --build-arg JIC_GPU=cuda|vulkan|hip
   # AND the matching device passed through. 999 means "as many as fit".
   JIC_N_GPU_LAYERS: ${JIC_N_GPU_LAYERS:-0}
+  # ── Remote OpenAI-compatible inference backend (optional) ─────────
+  # Unset = the local GGUF path, byte-for-byte. Set a *_API_BASE (a ROOT
+  # URL — JIC appends /v1/chat/completions or /v1/embeddings) to run that
+  # half against a remote pool; the corresponding GGUF is then never
+  # loaded. See .env.example and architecture.md §8. Empty passes through
+  # as unset (config.h treats empty as absent).
+  JIC_LLM_API_BASE: ${JIC_LLM_API_BASE:-}
+  JIC_LLM_API_KEY: ${JIC_LLM_API_KEY:-}
+  JIC_LLM_API_MODEL: ${JIC_LLM_API_MODEL:-}
+  JIC_EMBEDDING_API_BASE: ${JIC_EMBEDDING_API_BASE:-}
+  JIC_EMBEDDING_API_KEY: ${JIC_EMBEDDING_API_KEY:-}
+  JIC_EMBEDDING_API_MODEL: ${JIC_EMBEDDING_API_MODEL:-}
 
 x-jic-hardening: &jic-hardening
   init: true
