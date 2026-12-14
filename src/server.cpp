@@ -380,6 +380,16 @@ static void handle_status(const httplib::Request&, httplib::Response& res) {
     status["inference"] = {
         {"backend", JIC_GPU_BACKEND},
         {"requested_gpu_layers", env_or_int("JIC_N_GPU_LAYERS", 0)},
+        // Which backends are remote (JIC_LLM_API_BASE /
+        // JIC_EMBEDDING_API_BASE set). The bases are operator configuration,
+        // reported so a mis-pointed base is visible on /status; the API keys
+        // are never reported.
+        {"chat_backend",        remote_chat_enabled() ? "remote" : "local"},
+        {"chat_api_base",       get_llm_api_base()},
+        {"chat_api_model",      remote_chat_enabled() ? get_llm_api_model() : std::string("")},
+        {"embeddings_backend",  remote_embeddings_enabled() ? "remote" : "local"},
+        {"embeddings_api_base", get_embedding_api_base()},
+        {"embeddings_api_model", remote_embeddings_enabled() ? get_embedding_api_model() : std::string("")},
     };
     // Retrieval-space health. `dim` is what this build indexes; `mismatch`
     // is non-empty when the index on disk was written by a different
@@ -772,6 +782,13 @@ static void model_loader() {
     bool warned_emb = false,      warned_llm = false;       // "waiting for file"
     bool warned_emb_fail = false, warned_llm_fail = false;  // "present but won't load"
 
+    // Remote OpenAI-compatible backends (JIC_LLM_API_BASE /
+    // JIC_EMBEDDING_API_BASE): nothing to wait for on disk — the generator
+    // "loads" on its first init() and its own init() probes/fails loudly.
+    // Read once: the env does not change under a running process.
+    const bool emb_remote = remote_embeddings_enabled();
+    const bool llm_remote = remote_chat_enabled();
+
     while (g_running.load()) {
         // Load each model independently and only into an *empty* slot — never
         // reload over an already-loaded pointer (that would leak a multi-GB
@@ -781,19 +798,32 @@ static void model_loader() {
         if (g_running.load() &&
             g_embeddings.load(std::memory_order_acquire) == nullptr) {
             const std::string path = get_embedding_model_path();
-            if (model_file_ready(path)) {
+            if (emb_remote || model_file_ready(path)) {
                 auto* e = new EmbeddingGenerator();
                 if (e->init()) {
                     g_embeddings.store(e, std::memory_order_release);
-                    std::cout << "Embedding model loaded — semantic search enabled ("
-                              << describe_model_path(path) << ")" << std::endl;
+                    if (emb_remote) {
+                        std::cout << "Embedding backend: remote "
+                                  << get_embedding_api_base() << " model "
+                                  << get_embedding_api_model()
+                                  << " — semantic search enabled" << std::endl;
+                    } else {
+                        std::cout << "Embedding model loaded — semantic search enabled ("
+                                  << describe_model_path(path) << ")" << std::endl;
+                    }
                 } else {
                     delete e;   // frees any partial state; retry next scan
                     if (!warned_emb_fail) {   // don't re-log every scan
-                        std::cerr << "Embedding model present but failed to load "
-                                     "(corrupt or incompatible?) — "
-                                  << describe_model_path(path)
-                                  << "; will keep retrying" << std::endl;
+                        if (emb_remote) {
+                            std::cerr << "Remote embedding backend failed its "
+                                         "startup probe — will keep retrying"
+                                      << std::endl;
+                        } else {
+                            std::cerr << "Embedding model present but failed to load "
+                                         "(corrupt or incompatible?) — "
+                                       << describe_model_path(path)
+                                       << "; will keep retrying" << std::endl;
+                        }
                         // Once per process, not once per scan. The GGUF file
                         // NAME is operator configuration (EMBEDDING_GGUF_FILE),
                         // not user content; describe_model_path() is not sent
@@ -819,19 +849,32 @@ static void model_loader() {
         if (g_running.load() &&
             g_llm.load(std::memory_order_acquire) == nullptr) {
             const std::string path = get_llm_model_path();
-            if (model_file_ready(path)) {
+            if (llm_remote || model_file_ready(path)) {
                 auto* l = new LLMGenerator();
                 if (l->init()) {
                     g_llm.store(l, std::memory_order_release);
-                    std::cout << "LLM loaded — /query now available ("
-                              << describe_model_path(path) << ")" << std::endl;
+                    if (llm_remote) {
+                        std::cout << "Chat backend: remote "
+                                  << get_llm_api_base() << " model "
+                                  << get_llm_api_model()
+                                  << " — /query now available" << std::endl;
+                    } else {
+                        std::cout << "LLM loaded — /query now available ("
+                                  << describe_model_path(path) << ")" << std::endl;
+                    }
                 } else {
                     delete l;
                     if (!warned_llm_fail) {   // don't re-log every scan
-                        std::cerr << "LLM present but failed to load "
-                                     "(corrupt or incompatible?) — "
-                                  << describe_model_path(path)
-                                  << "; will keep retrying" << std::endl;
+                        if (llm_remote) {
+                            std::cerr << "Remote chat backend request failed "
+                                         "during startup — will keep retrying"
+                                      << std::endl;
+                        } else {
+                            std::cerr << "LLM present but failed to load "
+                                         "(corrupt or incompatible?) — "
+                                       << describe_model_path(path)
+                                       << "; will keep retrying" << std::endl;
+                        }
                         jic::telemetry::capture(
                             jic::telemetry::Level::Error, "LLM present but failed to load",
                             {{"gguf_file", env_or("LLM_GGUF_FILE",
@@ -904,6 +947,19 @@ int main() {
     std::cout << "Model directory: " << resolved_gguf_dir()
               << " — models load in the background as they become available"
               << std::endl;
+
+    // ── Optional remote OpenAI-compatible backends ────────────────────
+    // When a JIC_LLM_API_BASE / JIC_EMBEDDING_API_BASE is set, the
+    // corresponding GGUF is NEVER loaded — the generator talks HTTP instead
+    // (see src/openai_client.h). Logged once at startup so an operator can
+    // see the intent before the loader thread runs; unset = local path,
+    // byte-for-byte the shipped behaviour.
+    if (remote_chat_enabled())
+        std::cout << "chat backend: remote " << get_llm_api_base()
+                  << " model " << get_llm_api_model() << std::endl;
+    if (remote_embeddings_enabled())
+        std::cout << "embedding backend: remote " << get_embedding_api_base()
+                  << " model " << get_embedding_api_model() << std::endl;
 
     // ── SQLite index ─────────────────────────────────────────────────
     const std::string db_path = get_db_path();

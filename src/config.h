@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cctype>
 #include <string>
 #include <cstdlib>
 #include <iostream>
@@ -54,6 +55,17 @@ const size_t KIWIX_MAX_ARTICLE_CHARS     = 4000;
 const int LLM_CONTEXT_SIZE   = 8192;  // n_ctx — token window
 const int LLM_MAX_TOKENS     = 1024;  // max tokens in a generated response
 const int LLM_BATCH_SIZE     = 512;
+
+// ── Remote OpenAI-compatible backend timeouts ────────────────────────
+// Only used when the JIC_LLM_API_BASE / JIC_EMBEDDING_API_BASE remote
+// backend is configured (see src/openai_client.h). A chat completion can
+// legitimately take a while on a shared pool, so its read timeout is
+// generous; embeddings should be quick and get a tight one. Connection
+// timeout is shared and deliberately short: an unreachable pool should
+// fail fast, not hang the request.
+const int LLM_API_CONNECT_TIMEOUT_SECONDS      = 5;
+const int LLM_API_READ_TIMEOUT_SECONDS         = 120;
+const int EMBEDDING_API_READ_TIMEOUT_SECONDS   = 30;
 
 // ── Request limits ───────────────────────────────────────────────────
 const size_t MAX_REQUEST_BODY  = 1 * 1024 * 1024; // 1 MB JSON body cap
@@ -214,6 +226,73 @@ inline std::string get_llm_model_name() {
 
 inline std::string get_embedding_model_name() {
     return env_or("EMBEDDING_MODEL", "gemini-embedding-2");
+}
+
+// ── Remote OpenAI-compatible inference backend (optional) ────────────
+// When JIC_LLM_API_BASE / JIC_EMBEDDING_API_BASE are set, the chat LLM
+// and/or the embeddings are served by a REMOTE OpenAI-compatible endpoint
+// (e.g. the Companion Hub) and the corresponding local GGUF is never
+// loaded. Unset (the default) leaves the local llama.cpp path untouched.
+// See src/openai_client.h for the client and architecture.md §8 for the
+// table. Bases are ROOT URLs: JIC appends /v1/chat/completions or
+// /v1/embeddings itself.
+
+// True when `s` is plausible as an OpenAI-style model id: non-empty, no
+// whitespace, made only of characters model ids use. A display name like
+// "Gemini Embedding 2" must NOT be sent as an id, while "nomic-embed-text"
+// may be. Unit-tested in tests/unit/test_openai_parse.cpp.
+inline bool looks_like_model_id(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '.' || c == '_' || c == '-' ||
+            c == ':' || c == '/')
+            continue;
+        return false;   // whitespace, commas, quotes, …: that is a label
+    }
+    return true;
+}
+
+inline std::string get_llm_api_base() {
+    return env_or("JIC_LLM_API_BASE", "");
+}
+
+inline bool remote_chat_enabled() {
+    return !get_llm_api_base().empty();
+}
+
+inline std::string get_llm_api_key() {
+    return env_or("JIC_LLM_API_KEY", "");
+}
+
+// Model id sent in the chat request body. JIC_LLM_API_MODEL wins; otherwise
+// fall back to LLM_MODEL (the display name doubles as an id in practice —
+// "gemma4:e4b" is a valid id shape).
+inline std::string get_llm_api_model() {
+    return env_or("JIC_LLM_API_MODEL", get_llm_model_name());
+}
+
+inline std::string get_embedding_api_base() {
+    return env_or("JIC_EMBEDDING_API_BASE", "");
+}
+
+inline bool remote_embeddings_enabled() {
+    return !get_embedding_api_base().empty();
+}
+
+inline std::string get_embedding_api_key() {
+    return env_or("JIC_EMBEDDING_API_KEY", "");
+}
+
+// Model id sent in the embeddings request body. JIC_EMBEDDING_API_MODEL
+// wins; otherwise the EMBEDDING_MODEL display name is used ONLY when it
+// looks like a model id — otherwise a sane default that matches the
+// indexed dimension (nomic-embed-text → 768 = EMBEDDING_DIM).
+inline std::string get_embedding_api_model() {
+    const std::string v = env_or("JIC_EMBEDDING_API_MODEL", "");
+    if (!v.empty()) return v;
+    const std::string display = get_embedding_model_name();
+    if (looks_like_model_id(display)) return display;
+    return "nomic-embed-text";
 }
 
 // ── Content import (catalog + upload) ─────────────────────────────────

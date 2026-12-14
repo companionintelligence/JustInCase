@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "llama.h"
 #include "config.h"
+#include "openai_client.h"
 
 class EmbeddingGenerator {
 private:
@@ -14,6 +15,46 @@ private:
     llama_context* ctx   = nullptr;
     std::mutex     mutex;
     int n_past = 0;
+    // Set by init() when JIC_EMBEDDING_API_BASE is configured: get_embedding()
+    // then POSTs to the remote OpenAI-compatible endpoint and no GGUF is ever
+    // loaded. Chosen once at init(); the env is not re-read per call.
+    bool remote_ = false;
+
+    // ── Remote path ──────────────────────────────────────────────────
+    // One POST {base}/v1/embeddings, body {model, input:[text]}. Failure —
+    // unreachable, non-2xx, malformed body, or a width that is not
+    // EMBEDDING_DIM — returns the same EMPTY vector the local path returns
+    // when it cannot embed, which every caller already treats as "skip this
+    // chunk / no vector search this turn". Silent truncation or zero-padding
+    // of a mismatched width is deliberately NOT done here: that is the
+    // invisible-corruption failure mode init()'s startup probe exists to
+    // refuse.
+    std::vector<float> remote_embed(const std::string& text) {
+        nlohmann::json body;
+        body["model"] = get_embedding_api_model();
+        body["input"] = nlohmann::json::array({text});
+
+        const std::string url = remote_api::endpoint_url(
+                get_embedding_api_base(), "/v1/embeddings");
+        const auto res = remote_api::post_json(
+                url, get_embedding_api_key(), body.dump(),
+                EMBEDDING_API_READ_TIMEOUT_SECONDS);
+
+        if (!res.ok) {
+            std::cerr << "Embeddings: remote request failed: " << res.error
+                      << std::endl;
+            return {};
+        }
+        auto vec = remote_api::parse_embedding(res.body);
+        if (static_cast<int>(vec.size()) != EMBEDDING_DIM) {
+            std::cerr << "Embeddings: remote backend returned "
+                      << vec.size() << "-dimensional vectors, this build "
+                      << "indexes " << EMBEDDING_DIM << " — dropped"
+                      << std::endl;
+            return {};
+        }
+        return vec;
+    }
 
     void reset_context() {
         if (ctx) llama_free(ctx);
@@ -38,6 +79,30 @@ public:
     }
 
     bool init() {
+        // ── Remote OpenAI-compatible backend ─────────────────────────
+        // No GGUF to load. Probe the endpoint ONCE at startup so a wrong
+        // base, a missing key, or a model whose width is not EMBEDDING_DIM
+        // fails fast and loud here — the same refusal the local path makes
+        // for a mismatched model — instead of every vector quietly going
+        // missing at query time.
+        if (remote_embeddings_enabled()) {
+            const auto probe = remote_embed("probe");
+            if (static_cast<int>(probe.size()) != EMBEDDING_DIM) {
+                std::cerr << "Remote embedding backend did not probe cleanly: "
+                          << get_embedding_api_base() << " model "
+                          << get_embedding_api_model() << " — refusing to "
+                          << "start semantic search rather than index vectors "
+                          << "of the wrong width." << std::endl;
+                return false;
+            }
+            remote_ = true;
+            std::cout << "Embedding backend: remote "
+                      << get_embedding_api_base() << " model "
+                      << get_embedding_api_model() << " (" << EMBEDDING_DIM
+                      << "-dimensional probe OK)" << std::endl;
+            return true;
+        }
+
         // Idempotent: the retry paths (server loader, ingestion wait-loop) may
         // call this repeatedly. Free any partial state from a prior failed
         // attempt so a reload never leaks a model/context.
@@ -91,8 +156,11 @@ public:
 
     /// Native width of the loaded model, or 0 when nothing is loaded.
     /// Reported on /status so an operator can see what is actually running
-    /// rather than what the build constant claims.
+    /// rather than what the build constant claims. In remote mode the width
+    /// is whatever the probe validated at init(): EMBEDDING_DIM by
+    /// construction.
     int embedding_width() const {
+        if (remote_) return EMBEDDING_DIM;
         return model ? llama_model_n_embd(model) : 0;
     }
 
@@ -102,6 +170,8 @@ public:
     // zero vector as if it were real, which silently poisons the search index.
     std::vector<float> get_embedding(const std::string& text) {
         std::lock_guard<std::mutex> lock(mutex);
+
+        if (remote_) return remote_embed(text);
 
         // Defensive: if a prior reset failed and left ctx null, don't call into
         // llama with a null context (crash). Try once to rebuild it first.

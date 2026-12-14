@@ -8,12 +8,69 @@
 #include <algorithm>
 #include "llama.h"
 #include "config.h"
+#include "openai_client.h"
 
 class LLMGenerator {
 private:
     llama_model*   model = nullptr;
     llama_context* ctx   = nullptr;
     std::mutex     mutex;
+    // Set by init() when JIC_LLM_API_BASE is configured: generate() then
+    // talks to the remote OpenAI-compatible backend and no GGUF is ever
+    // loaded. Chosen once at init(); the env is not re-read per request.
+    bool remote_ = false;
+
+    // The system message, picked by whether the prompt carries retrieved
+    // reference material. Shared by the local and remote generate paths so
+    // they cannot drift apart.
+    static const char* system_prompt_for(const std::string& prompt) {
+        if (prompt.find("REFERENCE MATERIALS:") != std::string::npos) {
+            return "You are a knowledgeable emergency-preparedness assistant. "
+                   "Answer clearly and practically using the reference materials "
+                   "provided.  Cite the source document when possible.  If the "
+                   "references don't cover the question, say so honestly.";
+        }
+        return "You are a helpful AI assistant.  Be friendly, concise, "
+               "and informative.";
+    }
+
+    // POST {base}/v1/chat/completions, non-streaming. Same posture as the
+    // local path's error strings: an "Error: ..." string the UI renders,
+    // never an exception across the handler boundary.
+    std::string remote_generate(const std::string& prompt) {
+        nlohmann::json body;
+        body["model"]       = get_llm_api_model();
+        body["temperature"] = 0.7f;   // same as the local sampler's temp
+        body["max_tokens"]  = LLM_MAX_TOKENS;
+        body["stream"]      = false;
+        body["messages"] = nlohmann::json::array({
+            {{"role", "system"}, {"content", system_prompt_for(prompt)}},
+            {{"role", "user"},   {"content", prompt}},
+        });
+
+        const std::string url = remote_api::endpoint_url(
+                get_llm_api_base(), "/v1/chat/completions");
+        const auto res = remote_api::post_json(
+                url, get_llm_api_key(), body.dump(),
+                LLM_API_READ_TIMEOUT_SECONDS);
+
+        if (!res.ok) {
+            std::cerr << "LLM: remote chat request failed: " << res.error
+                      << std::endl;
+            return "Error: remote chat backend unavailable (" + res.error + ")";
+        }
+
+        const std::string content = remote_api::parse_chat_content(res.body);
+        if (content.empty()) {
+            std::cerr << "LLM: remote chat response carried no content"
+                      << std::endl;
+            return "I'm having trouble generating a response. Please try again.";
+        }
+
+        std::cout << "LLM: remote generated " << content.length()
+                  << " chars" << std::endl;
+        return content;
+    }
 
 public:
     ~LLMGenerator() {
@@ -22,6 +79,15 @@ public:
     }
 
     bool init() {
+        // Remote OpenAI-compatible backend: nothing to load, nothing to
+        // free — generate() below takes the HTTP path instead. The startup
+        // log ("chat backend: remote ...") is emitted by main(); this is
+        // the entire local-bypass.
+        if (remote_chat_enabled()) {
+            remote_ = true;
+            return true;
+        }
+
         // Idempotent: the background loader retries this until it succeeds,
         // so free any partially-initialised state from a prior failed attempt
         // before reloading — otherwise a reload would leak a model/context.
@@ -63,6 +129,8 @@ public:
     std::string generate(const std::string& prompt) {
         std::lock_guard<std::mutex> lock(mutex);
 
+        if (remote_) return remote_generate(prompt);
+
         std::cout << "LLM: starting generation" << std::endl;
 
         // Fresh context for each request
@@ -87,19 +155,7 @@ public:
         // Build chat messages
         std::vector<llama_chat_message> messages;
 
-        const char* system_msg;
-        if (prompt.find("REFERENCE MATERIALS:") != std::string::npos) {
-            system_msg =
-                "You are a knowledgeable emergency-preparedness assistant. "
-                "Answer clearly and practically using the reference materials "
-                "provided.  Cite the source document when possible.  If the "
-                "references don't cover the question, say so honestly.";
-        } else {
-            system_msg =
-                "You are a helpful AI assistant.  Be friendly, concise, "
-                "and informative.";
-        }
-        llama_chat_message sys_msg = {"system", system_msg};
+        llama_chat_message sys_msg = {"system", system_prompt_for(prompt)};
         messages.push_back(sys_msg);
 
         llama_chat_message user_msg = {"user", prompt.c_str()};

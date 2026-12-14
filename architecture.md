@@ -210,6 +210,12 @@ after 1 h idle, bounded at 200.
 | `LLM_GGUF_FILE` | `Llama-3.2-3B-Instruct-Q4_K_M.gguf` | server, scripts | LLM file inside `gguf_models/` |
 | `EMBEDDING_GGUF_FILE` | `nomic-embed-text-v1.5.Q4_K_M.gguf` | server, ingestion, scripts | Embedding model file |
 | `LLM_MODEL` / `EMBEDDING_MODEL` | `llama3.2:3b` / `nomic-embed-text` | `/status` | Display names |
+| `JIC_LLM_API_BASE` | *(unset = local GGUF)* | server | Remote OpenAI-compatible chat backend. ROOT URL (e.g. `http://host:5002/api/inference`); JIC appends `/v1/chat/completions`. When set, the chat GGUF is never loaded |
+| `JIC_LLM_API_KEY` | *(unset = no auth header)* | server | Bearer token for the chat backend (`Authorization: Bearer <key>`) |
+| `JIC_LLM_API_MODEL` | falls back to `LLM_MODEL` | server | Model id sent in the chat request body |
+| `JIC_EMBEDDING_API_BASE` | *(unset = local GGUF)* | server, ingestion | Remote OpenAI-compatible embeddings backend. ROOT URL; JIC appends `/v1/embeddings`. When set, the embedding GGUF is never loaded; the endpoint is probed once at startup and a width ≠ `EMBEDDING_DIM` (768) is refused |
+| `JIC_EMBEDDING_API_KEY` | *(unset = no auth header)* | server, ingestion | Bearer token for the embeddings backend |
+| `JIC_EMBEDDING_API_MODEL` | falls back to `EMBEDDING_MODEL` if id-shaped, else `nomic-embed-text` | server, ingestion | Model id sent in the embeddings request body |
 | `JIC_SOURCES_DIR` | `public/sources` | server, ingestion | Library location |
 | `JIC_DB_PATH` | `data/jic.db` | server, ingestion | Index location |
 | `JIC_SCAN_INTERVAL_SEC` | `30` (min 5) | ingestion | Scan cadence |
@@ -228,6 +234,7 @@ Retrieval/runtime constants (compile-time, `src/config.h`):
 | `MAX_REQUEST_BODY` / `MAX_QUERY_CHARS` | 1 MB / 8000 | Input bounds |
 | `MAX_DOCUMENT_CHARS` | 8,000,000 | Per-document text cap |
 | `FILE_SETTLE_SECONDS` | 10 | Ingestion settle window |
+| `LLM_API_CONNECT/READ_TIMEOUT_SECONDS` / `EMBEDDING_API_READ_TIMEOUT_SECONDS` | 5 / 120 / 30 | Remote OpenAI-compatible backend timeouts (only used when a `*_API_BASE` is set) |
 
 ---
 
@@ -276,6 +283,7 @@ flowchart LR
 | Condition | Behaviour |
 |---|---|
 | GGUF models absent | Degraded mode: UI/status/library OK, `/query` → 503 with instructions |
+| Remote inference pool unreachable | Chat answers carry an `Error: remote chat backend unavailable (…)` string; embedding calls fail per-chunk and ingestion retries next scan. No silent fallback to GGUF — the configured backend is the truth |
 | Prompt exceeds decode batch | Chunked `llama_decode` slices (a single oversized batch aborts llama.cpp — fixed) |
 | Half-written file in library | Skipped until settled; fetcher renames atomically |
 | Oversized / image-only PDF | Marked `skipped`, surfaced in the library panel (no OCR yet) |

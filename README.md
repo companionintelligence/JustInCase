@@ -243,6 +243,8 @@ Additional environment knobs (all optional):
 | `SENTRY_DSN` | _(unset — reporting inert)_ | Enables opt-out error reporting. See [docs/1700-error-reporting.md](docs/1700-error-reporting.md) |
 | `CI_TELEMETRY` | _(unset)_ | `off` disables error reporting even with a DSN configured |
 | `CI_LOCAL_ONLY` | _(unset)_ | `true` disables all phone-home; beats `CI_TELEMETRY` |
+| `JIC_LLM_API_BASE` / `JIC_LLM_API_KEY` / `JIC_LLM_API_MODEL` | _(unset — local GGUF)_ | Remote OpenAI-compatible chat backend. The base is a ROOT URL; JIC appends `/v1/chat/completions`. When set, the chat GGUF is never loaded |
+| `JIC_EMBEDDING_API_BASE` / `JIC_EMBEDDING_API_KEY` / `JIC_EMBEDDING_API_MODEL` | _(unset — local GGUF)_ | Same for embeddings (`/v1/embeddings`). The endpoint's vector width is probed at startup; anything other than 768 dimensions is refused |
 
 Error reporting is **opt-out** but only exists in images built with
 `--build-arg JIC_SENTRY=1`; the default build links no Sentry SDK at all. JIC
